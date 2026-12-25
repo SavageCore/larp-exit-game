@@ -1,6 +1,6 @@
 [package]
 name = "larp-exit-game"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Standalone native mod that shows the pause menu's Exit Game and quits the title"
 license = "GPL-3.0-or-later"

@@ -1,5 +1,12 @@
 Standalone native mod that shows the pause menu's Exit Game and quits the title in the supported build.
 
+## What's changed in v0.1.1
+
+- Hooks are now installed by a worker thread instead of inside the loader
+  notification callback, which Microsoft warns against calling other modules from.
+- Memory-protection restore and instruction-cache flush failures are now checked
+  instead of ignored, with the original bytes put back on failure.
+
 ## Install
 
 1. Download `larp_exit_game.dll` below.
