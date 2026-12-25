@@ -57,6 +57,11 @@ pub enum PatchError {
     NoRoomNearby,
     /// A page or the site could not be made writable or executable.
     Protect,
+    /// The instruction cache could not be flushed after writing.
+    Flush,
+    /// A write failed after copying and putting the original bytes back
+    /// failed too; the site may still hold the new bytes.
+    IncompleteRollback,
 }
 
 /// Whether `code` (at least 5 bytes at address `site`) is `call target`.
@@ -81,7 +86,7 @@ pub unsafe fn replace_pointer(at: usize, expected: usize, new: usize) -> Result<
         return Err(PatchError::OtherCode);
     }
     // SAFETY: the caller's promise; a pointer is written like any bytes.
-    unsafe { write(at, &new.to_le_bytes(), PAGE_READWRITE) }
+    unsafe { write(at, &new.to_le_bytes(), PAGE_READWRITE, &expected.to_le_bytes()) }
 }
 
 /// Redirects the `call target` at `site` to a thunk that sets `edx` to
@@ -109,14 +114,20 @@ pub unsafe fn redirect_call(
         if VirtualProtect(thunk as *const c_void, PAGE, PAGE_EXECUTE_READ, &mut old) == 0 {
             return Err(PatchError::Protect);
         }
-        FlushInstructionCache(GetCurrentProcess(), thunk as *const c_void, code.len());
+        if FlushInstructionCache(GetCurrentProcess(), thunk as *const c_void, code.len()) == 0 {
+            return Err(PatchError::Flush);
+        }
     }
     let jump = i32::try_from(thunk as i64 - (site as i64 + 5))
         .map_err(|_| PatchError::NoRoomNearby)?;
     let mut call = [0xE8, 0, 0, 0, 0];
     call[1..].copy_from_slice(&jump.to_le_bytes());
+    // Snapshot the checked call before overwriting it: `found` aliases the
+    // site, so it cannot serve as the undo bytes.
+    let mut undo = [0u8; 5];
+    undo.copy_from_slice(found);
     // SAFETY: the caller's promise; the bytes were checked above.
-    unsafe { write(site, &call, PAGE_EXECUTE_READWRITE) }
+    unsafe { write(site, &call, PAGE_EXECUTE_READWRITE, &undo) }
 }
 
 /// `mov edx, value ; jmp qword ptr [rip+0] ; target`.
@@ -129,22 +140,58 @@ fn thunk_code(value: u32, target: usize) -> [u8; 19] {
     code
 }
 
-/// Writes `bytes` at `at` under `protect`, restoring the old protection.
+/// Writes `bytes` at `at` under `protect`, restoring the old protection
+/// afterwards and checking both that and the instruction-cache flush.
+/// If a step after the copy fails, `undo` (the bytes being replaced) is
+/// put back before the error is returned, so an `Err` other than
+/// `IncompleteRollback` means the range holds what it held before.
+///
+/// # Safety
+/// `at..at + bytes.len()` is mapped memory the caller may write, and no
+/// thread is using it for the duration of the write; `undo` has the same
+/// length as `bytes` and does not alias `at`.
+unsafe fn write(
+    at: usize,
+    bytes: &[u8],
+    protect: u32,
+    undo: &[u8],
+) -> Result<(), PatchError> {
+    match unsafe { write_checked(at, bytes, protect) } {
+        Ok(()) => Ok(()),
+        Err((error, false)) => Err(error),
+        Err((error, true)) => match unsafe { write_checked(at, undo, protect) } {
+            Ok(()) => Err(error),
+            Err(_) => Err(PatchError::IncompleteRollback),
+        },
+    }
+}
+
+/// One checked protect-copy-restore-flush pass. The bool in the error
+/// reports whether the copy already happened when the failure hit.
 ///
 /// # Safety
 /// `at..at + bytes.len()` is mapped memory the caller may write, and no
 /// thread is using it for the duration of the write.
-unsafe fn write(at: usize, bytes: &[u8], protect: u32) -> Result<(), PatchError> {
+unsafe fn write_checked(
+    at: usize,
+    bytes: &[u8],
+    protect: u32,
+) -> Result<(), (PatchError, bool)> {
     let mut old = 0u32;
     // SAFETY: the caller's range.
     if unsafe { VirtualProtect(at as *const c_void, bytes.len(), protect, &mut old) } == 0 {
-        return Err(PatchError::Protect);
+        return Err((PatchError::Protect, false));
     }
     // SAFETY: writable now, by the caller's promise.
     unsafe {
         ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as *const c_void, bytes.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const c_void, bytes.len());
+        let mut current = 0u32;
+        if VirtualProtect(at as *const c_void, bytes.len(), old, &mut current) == 0 {
+            return Err((PatchError::Protect, true));
+        }
+        if FlushInstructionCache(GetCurrentProcess(), at as *const c_void, bytes.len()) == 0 {
+            return Err((PatchError::Flush, true));
+        }
     }
     Ok(())
 }

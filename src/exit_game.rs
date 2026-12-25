@@ -87,6 +87,10 @@ pub fn install_once(base: usize) {
             STATE.store(2, Ordering::Release);
             say("Exit Game: ends the title, but could not be shown.");
         }
+        Err(PatchError::IncompleteRollback) => {
+            STATE.store(3, Ordering::Release);
+            say("Exit Game: install failed and rollback was incomplete; restart without this mod.");
+        }
         Err(_) => {
             STATE.store(3, Ordering::Release);
             say("Exit Game: this title build is not the one supported; no changes made.");
